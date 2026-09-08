@@ -1,5 +1,5 @@
 """
-Wheel Visualizer
+Wheel Visualizer — Milestone 1
 Local wheel detection + segmentation + ellipse geometry.
 
 Runs on an M1/Apple-Silicon Mac (MPS) or CPU. No GPU rental needed for this stage.
@@ -40,13 +40,17 @@ from transformers import (
     SamProcessor,
 )
 
+# Enable reading Apple HEIC/HEIF photos (e.g. straight off an iPhone) through Pillow.
+# Runs at import, so anything that imports this module gets HEIC support too.
 register_heif_opener()
 
+# ----- model ids (small/stable variants chosen for a 16GB M1) -----
 DINO_ID = "IDEA-Research/grounding-dino-tiny"
 SAM_ID = "facebook/sam-vit-base"
 
 
 def pick_device() -> str:
+    # MPS = Apple Silicon GPU. Some ops still fall back to CPU (see env var above).
     if torch.backends.mps.is_available():
         return "mps"
     if torch.cuda.is_available():
@@ -56,10 +60,10 @@ def pick_device() -> str:
 
 @dataclass
 class WheelDetection:
-    box: tuple
+    box: tuple            # (x1, y1, x2, y2) in pixels
     score: float
-    mask: np.ndarray
-    ellipse: tuple | None
+    mask: np.ndarray      # bool array, HxW
+    ellipse: tuple | None  # ((cx, cy), (major, minor), angle_deg) or None
 
 
 def detect_wheels(image: Image.Image, model, processor, device, box_thr=0.35, text_thr=0.25):
@@ -82,6 +86,8 @@ def detect_wheels(image: Image.Image, model, processor, device, box_thr=0.35, te
 def segment_box(image: Image.Image, box, model, processor, device) -> np.ndarray:
     """SAM: turn one detection box into a precise boolean mask."""
     inputs = processor(image, input_boxes=[[box.tolist()]], return_tensors="pt")
+    # MPS (Apple Silicon GPU) can't hold float64; the box coords come out as double.
+    # Downcast only the float64 tensors — leave integer size tensors alone.
     for k, v in inputs.items():
         if isinstance(v, torch.Tensor) and v.dtype == torch.float64:
             inputs[k] = v.to(torch.float32)
@@ -93,6 +99,7 @@ def segment_box(image: Image.Image, box, model, processor, device) -> np.ndarray
         inputs["original_sizes"].cpu(),
         inputs["reshaped_input_sizes"].cpu(),
     )
+    # masks[0] shape: (num_boxes, num_candidates, H, W). Pick the highest-IoU candidate.
     scores = outputs.iou_scores.cpu().numpy()[0, 0]
     best = int(np.argmax(scores))
     return masks[0][0, best].numpy().astype(bool)
@@ -105,9 +112,9 @@ def fit_ellipse(mask: np.ndarray):
     if not contours:
         return None
     biggest = max(contours, key=cv2.contourArea)
-    if len(biggest) < 5:
+    if len(biggest) < 5:  # fitEllipse needs >= 5 points
         return None
-    return cv2.fitEllipse(biggest)
+    return cv2.fitEllipse(biggest)  # ((cx, cy), (MA, ma), angle)
 
 
 def run(image_path: str, out_path: str):
@@ -128,6 +135,7 @@ def run(image_path: str, out_path: str):
         print("[warn] no wheels detected — try lowering box_thr/text_thr in detect_wheels()")
         return
 
+    # Free DINO before loading SAM to keep memory low on 16GB machines.
     del dino
     if device == "mps":
         torch.mps.empty_cache()
@@ -144,6 +152,7 @@ def run(image_path: str, out_path: str):
             WheelDetection(box=tuple(box.tolist()), score=float(score), mask=mask, ellipse=ellipse)
         )
 
+    # ----- visualize -----
     vis = cv2.cvtColor(np.array(image), cv2.COLOR_RGB2BGR)
     overlay = vis.copy()
     for d in detections:
@@ -156,6 +165,7 @@ def run(image_path: str, out_path: str):
     cv2.imwrite(out_path, vis)
     print(f"[done] wrote {out_path}")
 
+    # ----- geometry you'll pass to the generative step later -----
     for i, d in enumerate(detections):
         if d.ellipse:
             (cx, cy), (major, minor), angle = d.ellipse

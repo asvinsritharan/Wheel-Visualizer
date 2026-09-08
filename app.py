@@ -1,8 +1,12 @@
 """
-Wheel Visualizer
-Upload a vehicle photo and replacement wheel photo. Replace wheels on vehicle photo with the wheels in the replacement wheel photo.
+Wheel Visualizer — Gradio UI
+Upload a vehicle photo and a replacement-wheel photo, detect the wheels, and
+composite the new wheel into place.
 
-Uses local classical composite using OPENCV to run natively on Mac without using API tokens.
+This version does the replacement with a LOCAL classical composite (OpenCV) so it
+runs entirely on your Mac with no API token. It reuses the detection/segmentation
+helpers from wheel_segment.py. The generative upgrade (Replicate/fal) slots into
+generate_replacement() later — see the note at the bottom.
 
 Run:
     export PYTORCH_ENABLE_MPS_FALLBACK=1
@@ -31,7 +35,12 @@ from wheel_segment import (
     pick_device,
     segment_box,
 )
+from wheel_isolate import isolate_wheel
+from generate_local import generate_replacement
 
+# ---------------------------------------------------------------------------
+# Load models ONCE at startup (not per click) so the UI stays responsive.
+# ---------------------------------------------------------------------------
 DEVICE = pick_device()
 print(f"[startup] device: {DEVICE} — loading models (first run downloads weights)...")
 DINO_PROC = AutoProcessor.from_pretrained(DINO_ID)
@@ -69,42 +78,107 @@ def _find_wheels(image: Image.Image):
     return found
 
 
-def composite_wheel(car_bgr: np.ndarray, wheel_bgr: np.ndarray, mask: np.ndarray) -> np.ndarray:
+def warp_wheel_to_ellipse(wheel_bgra, center, axis_a, axis_b, angle, out_shape):
     """
-    Paste the replacement wheel into the masked region.
-    v1 approach: resize the reference wheel to the mask's bounding box, then
-    alpha-blend it in using a feathered version of the SAM mask. The mask gives
-    the exact wheel silhouette (including fender occlusion), so the result stays
-    inside the real wheel shape even though this doesn't correct perspective.
+    Map the front-on isolated wheel (a circle in its own frame) onto the oriented
+    ellipse of the car's wheel, so the replacement takes the same tilt/perspective.
+
+    A circle -> ellipse is an affine map (anisotropic scale + rotation + translation).
+    We define it from three point correspondences using OpenCV's own ellipse
+    parametrization, so the result is guaranteed to line up with the rim mask (drawn
+    with the same angle). Point at parametric t on an ellipse (center, half-axes A/B,
+    angle phi) is:  x = cx + A cos t cos phi - B sin t sin phi
+                    y = cy + A cos t sin phi + B sin t cos phi
+    We sample t = 0 (A-axis tip) and t = 90 deg (B-axis tip), plus the center.
     """
-    ys, xs = np.where(mask)
-    if len(xs) == 0:
+    H, W = out_shape
+    h, w = wheel_bgra.shape[:2]
+    cx, cy = center
+    A, B = axis_a / 2.0, axis_b / 2.0
+    phi = np.deg2rad(angle)
+    cphi, sphi = np.cos(phi), np.sin(phi)
+
+    # Reference wheel is inscribed in its (w x h) crop: center, right-mid, bottom-mid.
+    src = np.float32([[w / 2.0, h / 2.0], [w, h / 2.0], [w / 2.0, h]])
+    dst = np.float32(
+        [
+            [cx, cy],                          # t center
+            [cx + A * cphi, cy + A * sphi],    # t = 0   -> A-axis tip
+            [cx - B * sphi, cy + B * cphi],    # t = 90  -> B-axis tip
+        ]
+    )
+    M = cv2.getAffineTransform(src, dst)
+    return cv2.warpAffine(
+        wheel_bgra,
+        M,
+        (W, H),
+        flags=cv2.INTER_LINEAR,
+        borderMode=cv2.BORDER_CONSTANT,
+        borderValue=(0, 0, 0, 0),
+    )
+
+
+def composite_rim(
+    car_bgr: np.ndarray,
+    wheel_bgra: np.ndarray,
+    wheel_mask: np.ndarray,
+    ellipse,
+    rim_scale: float,
+) -> np.ndarray:
+    """
+    Replace only the RIM, keeping the car's tire, and orient the new rim to match
+    the car's wheel.
+
+    The detected wheel mask + fitted ellipse describe the whole tire-and-rim disc.
+    The rim is a smaller concentric ellipse inside it. We build an inner ellipse by
+    scaling the outer one by `rim_scale`, intersect it with the detected wheel mask
+    (so we never paint outside the real wheel, e.g. past the fender), warp the
+    isolated replacement onto that oriented inner ellipse, and blend it in. The tire
+    annulus between the inner ellipse and the outer wheel edge is left untouched.
+
+    `wheel_bgra` is the isolated rim in BGRA (background already transparent), so its
+    own alpha channel keeps us from pasting any leftover background.
+    """
+    if ellipse is None:
         return car_bgr
-    x1, x2 = xs.min(), xs.max()
-    y1, y2 = ys.min(), ys.max()
-    bw, bh = x2 - x1 + 1, y2 - y1 + 1
 
-    resized = cv2.resize(wheel_bgr, (bw, bh), interpolation=cv2.INTER_AREA)
+    (cx, cy), (axis_a, axis_b), angle = ellipse
+    H, W = car_bgr.shape[:2]
+    inner_a, inner_b = axis_a * rim_scale, axis_b * rim_scale
 
-    out = car_bgr.copy()
-    region = out[y1 : y2 + 1, x1 : x2 + 1].astype(np.float32)
-    local_mask = mask[y1 : y2 + 1, x1 : x2 + 1].astype(np.float32) * 255.0
-    # Feather the mask edge a couple of pixels so the seam isn't hard.
-    alpha = cv2.GaussianBlur(local_mask, (0, 0), sigmaX=2.0) / 255.0
-    alpha = alpha[..., None]
+    # Rim region = oriented inner ellipse, clipped to the actually-detected wheel.
+    rim_mask = np.zeros((H, W), np.uint8)
+    cv2.ellipse(rim_mask, ((cx, cy), (inner_a, inner_b), angle), 255, -1)
+    rim_mask = cv2.bitwise_and(rim_mask, wheel_mask.astype(np.uint8) * 255)
+    if not rim_mask.any():
+        return car_bgr
 
-    blended = resized.astype(np.float32) * alpha + region * (1.0 - alpha)
-    out[y1 : y2 + 1, x1 : x2 + 1] = blended.astype(np.uint8)
-    return out
+    # Orient the replacement to the ellipse (same tilt as the car's wheel).
+    warped = warp_wheel_to_ellipse(
+        wheel_bgra, (cx, cy), inner_a, inner_b, angle, (H, W)
+    )
+    ref_bgr = warped[:, :, :3].astype(np.float32)
+    ref_alpha = warped[:, :, 3].astype(np.float32) / 255.0
+
+    # Final alpha = replacement's own alpha AND the rim region, feathered slightly.
+    alpha = ref_alpha * (rim_mask.astype(np.float32) / 255.0)
+    alpha = cv2.GaussianBlur(alpha, (0, 0), sigmaX=1.2)[..., None]
+
+    out = car_bgr.astype(np.float32)
+    out = ref_bgr * alpha + out * (1.0 - alpha)
+    return out.astype(np.uint8)
 
 
+# ---------------------------------------------------------------------------
+# Gradio callbacks
+# ---------------------------------------------------------------------------
 def on_detect(car: Image.Image):
     if car is None:
-        return None, "Upload a vehicle photo first."
+        return None, "⬆️ Upload a vehicle photo first."
     car = _prep(car)
     wheels = _find_wheels(car)
     if not wheels:
-        return None, "No wheels detected. Try a photo of vehicle with better view of the wheels, or lower the thresholds in detect_wheels()."
+        return None, "No wheels detected. Try a clearer side-on photo, or lower the thresholds in detect_wheels()."
 
     vis = _pil_to_bgr(car)
     overlay = vis.copy()
@@ -116,28 +190,65 @@ def on_detect(car: Image.Image):
     return _bgr_to_rgb(vis), f"Detected {len(wheels)} wheel(s). Now upload a replacement wheel and hit Replace."
 
 
-def on_replace(car: Image.Image, wheel: Image.Image):
+def on_replace(car: Image.Image, wheel: Image.Image, rim_scale: float, method: str):
     if car is None or wheel is None:
-        return None, "You need both a vehicle photo and a replacement wheel photo."
+        return None, None, "⬆️ You need both a vehicle photo and a replacement-wheel photo."
     car = _prep(car)
     wheel = _prep(wheel)
+
+    # --- AI path: local ComfyUI reconstructs the whole image with the new wheels ---
+    if method.startswith("AI"):
+        try:
+            result = generate_replacement(car, wheel)
+        except Exception as e:
+            return None, None, f"⚠️ AI generation failed: {e}"
+
+        status = "Generated locally via ComfyUI (Qwen-Image-Edit-2511)."
+        # Score it — fidelity, lift over the original wheels, and background preservation.
+        try:
+            from evaluate import get_evaluator
+
+            metrics = get_evaluator(DEVICE).evaluate(car, wheel, result, _find_wheels)
+            status += (
+                f"\n\n**Evaluation** — "
+                f"wheel-design fidelity: **{metrics['fidelity_generated']}** "
+                f"(vs original wheels {metrics['fidelity_baseline']}, "
+                f"lift **{metrics['fidelity_lift']:+}**); "
+                f"scene preserved: **{metrics['scene_similarity']}**. "
+                f"Logged to eval_results.csv."
+            )
+        except Exception as e:
+            status += f"\n\n(eval skipped: {e})"
+
+        return np.array(result), None, status
+
+    # --- Local path: fast, offline classical composite (rim only, tire kept) ---
+    isolated = isolate_wheel(wheel, SAM, SAM_PROC, DEVICE)
+    wheel_bgra = cv2.cvtColor(np.array(isolated), cv2.COLOR_RGBA2BGRA)
+
     wheels = _find_wheels(car)
     if not wheels:
-        return None, "No wheels detected to replace."
+        return None, isolated, "No wheels detected to replace."
 
     car_bgr = _pil_to_bgr(car)
-    wheel_bgr = _pil_to_bgr(wheel)
-    for mask, _ellipse, _score in wheels:
-        car_bgr = composite_wheel(car_bgr, wheel_bgr, mask)
-    return _bgr_to_rgb(car_bgr), (
-        f"Replaced {len(wheels)} wheel(s) with a local composite. "
-        "Lighting/perspective aren't corrected yet that's the generative step."
+    for mask, ellipse, _score in wheels:
+        car_bgr = composite_rim(car_bgr, wheel_bgra, mask, ellipse, rim_scale)
+
+    return (
+        _bgr_to_rgb(car_bgr),
+        isolated,
+        f"Local composite: replaced the rim on {len(wheels)} wheel(s), tire kept. "
+        f"Rim-size slider is at {rim_scale:.2f}. (This is the fast offline preview — "
+        "switch to AI for a full reconstruction.)",
     )
 
 
+# ---------------------------------------------------------------------------
+# UI
+# ---------------------------------------------------------------------------
 with gr.Blocks(title="Wheel Visualizer") as demo:
     gr.Markdown(
-        "#Wheel Visualizer\n"
+        "# 🛞 Wheel Visualizer\n"
         "Upload a vehicle photo and a wheel photo, detect the wheels, then swap them in."
     )
     with gr.Row():
@@ -146,17 +257,50 @@ with gr.Blocks(title="Wheel Visualizer") as demo:
     with gr.Row():
         detect_btn = gr.Button("1 · Detect wheels")
         replace_btn = gr.Button("2 · Replace wheels", variant="primary")
+    method = gr.Radio(
+        choices=[
+            "AI — Qwen-Image-Edit (Replicate, best; ~$0.03/run)",
+            "Local composite (fast, offline)",
+        ],
+        value="AI — Qwen-Image-Edit (Replicate, best; ~$0.03/run)",
+        label="Replacement method",
+    )
+    rim_scale = gr.Slider(
+        minimum=0.40,
+        maximum=0.90,
+        value=0.62,
+        step=0.01,
+        label="Rim size — local composite only (fraction of wheel to replace; lower keeps more tire)",
+    )
     status = gr.Markdown()
     with gr.Row():
         detect_out = gr.Image(label="Detected wheels")
+        isolated_out = gr.Image(label="Isolated wheel (background removed)")
         result_out = gr.Image(label="Result")
 
     detect_btn.click(on_detect, inputs=car_in, outputs=[detect_out, status])
-    replace_btn.click(on_replace, inputs=[car_in, wheel_in], outputs=[result_out, status])
+    replace_btn.click(
+        on_replace,
+        inputs=[car_in, wheel_in, rim_scale, method],
+        outputs=[result_out, isolated_out, status],
+    )
 
+    # On upload, bounce the decoded image back into the box as PNG so HEIC files
+    # actually preview (and orientation is corrected) in non-Safari browsers.
     car_in.upload(_prep, inputs=car_in, outputs=car_in)
     wheel_in.upload(_prep, inputs=wheel_in, outputs=wheel_in)
 
 
 if __name__ == "__main__":
     demo.launch()
+
+
+# ---------------------------------------------------------------------------
+# NEXT: evaluation harness. Use the detection masks (wheel_segment) to measure
+# whether the AI actually replaced the wheels well:
+#   - CLIP / DINOv2 image-embedding similarity between the uploaded wheel and the
+#     wheel region of the output (did it preserve the design?)
+#   - mask IoU / structural checks that the rest of the car is unchanged
+# Log across many test cases to Weights & Biases. That measured comparison
+# (AI vs local baseline) is the piece that reads as data science.
+# ---------------------------------------------------------------------------
